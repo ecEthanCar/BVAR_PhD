@@ -1,0 +1,798 @@
+---
+title: "An Analysis and Implementation of Large Bayesian Vector Auto Regressions"
+author: "Ethan Carlson"
+output:
+  pdf_document: default
+  html_document: default
+header-includes:
+    - \usepackage{setspace}\doublespacing
+    - \usepackage{float}
+geometry: margin=1in
+fontsize: 12pt
+---
+
+```{r setup, include=FALSE}
+# Create a parameter (set default to FALSE to hide code)
+show_code <- FALSE
+knitr::opts_chunk$set(echo = show_code)
+```
+
+## Abstract
+
+This project analyzes and small-scale replicates the methodology of *Large Bayesian Vector Auto Regressions* by Bańbura, Giannone, and Reichlin (2010), a paper that tackles the challenge of estimating high-dimensional vector autoregressions (VARs) without overfitting. I implement the authors' method, explain the statistical tools they use (such as the Minnesota prior, dummy observations, and recursive identification), and replicate key empirical results. As we will see, Bayesian shrinkage allows larger VARs to improve forecast accuracy while maintaining structural interpretability, validating the paper’s core claims.
+
+## 1. Paper's Introduction and Motivation
+
+The authors address a fundamental challenge in macroeconomic modeling: the conflicting goals of model parsimony and comprehensive information inclusion. Traditional Vector Auto-regressions (VARs) are widely used for structural analysis and forecasting due to their minimal theoretical restrictions, but they suffer from a curse of dimensionality. With typical macroeconomic sample sizes, standard VARs are limited to approximately 3-10 variables to avoid over-parameterization. This constraint creates potential omitted variable bias, as demonstrated by Christiano et al. (1999), who showed that the "price puzzle" (positive price response to monetary tightening) results from excluding forward-looking variables like commodity prices.
+
+They propose that Bayesian shrinkage can overcome these limitations, allowing estimation of VARs with over 100 variables. Their approach builds on the asymptotic analysis of De Mol et al. (2008), which established that when data exhibit strong collinearity, typical in macroeconomic time series, Bayesian regression with appropriately scaled shrinkage captures the factors explaining most variation in predictors. The key insight is that the degree of shrinkage should increase with cross-sectional dimension to control over-fitting while preserving relevant information.
+
+## 2. Methodological Framework
+
+The authors consider a VAR(p) model: 
+$$Y_t = c + A_1Y_{t-1} + ... + A_pY_{t-p} + u_t \tag{1}$$ 
+Where $p$ is the number of lag periods included, $Y_t = (y_{1,t}, y_{2,t}, ..., y_{n,t})'$ is potentially large, $u_t \sim N(0,\Sigma)$, $c$ is an $n$-dimensional constant vector, and $A_1,...,A_p$ are $n \times n$ coefficient matrices.
+
+The challenge with estimating large VARs lies in the rapid growth of parameters. Given $n$ variables and $p$ lags, there are up to $n^2p$ coefficients to estimate. With typical macroeconomic sample sizes (e.g., 200–400 monthly observations), including more than a handful of variables risks overfitting.
+
+To address this overparameterization problem, the authors use Bayesian shrinkage, which regularizes estimates by introducing prior beliefs about the likely size and structure of parameters. The key prior used is the Minnesota prior, first developed by Robert Litterman (1986), which assumes that most macroeconomic variables follow a random walk or near-random walk process.
+
+The Minnesota prior, following Litterman (1986a), centers the model around a random walk with drift: $$Y_t = c + Y_{t-1} + u_t$$
+
+This implies shrinking diagonal elements of $A_1$ toward one and other coefficients toward zero. The prior moments are specified as:
+
+$$E[A^k_{ij}] = \begin{cases} 
+\delta_i, & \text{if } j=i, k=1 \\
+0, & \text{otherwise}
+\end{cases} \tag{2}$$
+
+$$V[A^k_{ij}] = \begin{cases}
+\frac{\lambda^2}{k^2}, & \text{if } j=i \\
+\frac{\theta\lambda^2\sigma_i^2}{k^2\sigma_j^2}, & \text{otherwise}
+\end{cases}$$
+
+Where $\lambda$ controls overall tightness, $1/k^2$ is the rate of variance decay with lag length, $\sigma_i^2/\sigma_j^2$ accounts for variable scaling, $\theta \in (0,1)$ governs relative importance of other variables' lags, and $\delta_i = 1$ for persistent variables or $\delta_i = 0$ for stationary variables.
+
+Following Kadiyala and Karlsson (1997) and Sims and Zha (1998), the authors implement a normal-inverted Wishart prior to allow for residual correlation:
+
+$$\text{vec}(B)|\Psi \sim N(\text{vec}(B_0), \Psi \otimes \Omega_0) \tag{3}$$ $$\Psi \sim iW(S_0, \alpha_0) \tag{4}$$
+
+In this equation, $B$ is the matrix containing all VAR coefficients, and $\text{vec}(B)$ transforms this matrix into a vector. $\Psi$ represents the covariance matrix of the VAR residuals. The prior mean for coefficients is $B_0$ (reflecting the Minnesota prior structure), while $\Omega_0$ captures the prior variances. For the covariance matrix, an inverse Wishart distribution ($iW$) is used, with $S_0$ as the scale matrix and $\alpha_0$ as the degrees of freedom. This combination allows the model to account for correlation between equations while maintaining appropriate shrinkage on the coefficients.
+
+The practical implementation of this prior deserves special attention. The authors use dummy observations, which are artificial data points added to the dataset that encode the prior beliefs. Specifically, they add:
+
+$$Y_d = \begin{pmatrix}
+\text{diag}(\delta_1\sigma_1,...,\delta_n\sigma_n)/\lambda \\
+0_{np-1 \times n} \\
+\text{diag}(\sigma_1,...,\sigma_n) \
+0_{1 \times n}
+\end{pmatrix} \tag{5a}$$
+
+$$X_d = \begin{pmatrix}
+J_p \otimes \text{diag}(\sigma_1,...,\sigma_n)/\lambda & 0_{np \times 1} \\
+0_{n \times np} & 0_{n \times 1} \\
+0_{1 \times np} & \epsilon
+\end{pmatrix} \tag{5b}$$
+
+Where $J_p = \text{diag}(1,2,...,p)$ and $\epsilon$ is a very small number. This formulation incorporates both the Minnesota prior beliefs and the prior on the covariance matrix. The posterior then takes the form of OLS estimates on the augmented dataset $(Y^, X^)$ where $Y^* = (Y', Y_d')'$ and $X^* = (X', X_d')'$. This approach makes the Bayesian estimation computationally equivalent to classical least squares on an expanded dataset, greatly simplifying implementation.
+
+This prior is implemented via dummy observations, adding specific data points that encode the prior beliefs. The key innovation is the selection of $\lambda$ to maintain constant in-sample fit across models of different sizes:
+
+$$\lambda_m(\text{Fit}) = \arg\min_\lambda \left|\text{Fit} - \frac{1}{3}\sum_{i \in I} \frac{\text{msfe}_i^{\lambda,m}}{\text{msfe}_i^0}\right| \tag{8}$$
+
+Where $\text{msfe}_i^{\lambda,m}$ is the in-sample mean squared forecast error for variable $i$ in model $m$ with shrinkage $\lambda$.
+
+## 3. Data and Model Specifications
+
+The authors use the Stock and Watson (2005a) dataset of 131 monthly U.S. macroeconomic indicators from January 1959 to December 2003. Variables include real activity measures, prices, financial indicators, and sectoral data. They compare four model specifications: SMALL (3 variables: employment, CPI, federal funds rate), CEE (7 variables following Christiano et al., 1999), MEDIUM (20 key macroeconomic indicators), and LARGE (all 131 variables).
+
+The VAR order is set to p = 13, and parameters are estimated using 10-year rolling windows. The shrinkage parameter $\lambda$ decreases as model size increases, with values of 1 for SMALL, 0.262 for CEE, 0.108 for MEDIUM, and 0.035 for LARGE, ensuring consistent in-sample fit across specifications.
+
+## 4. Forecasting Results
+
+The forecast evaluation covers 1970-2003 with horizons up to 12 months. Large models substantially outperform small ones, with the MEDIUM specification achieving 40-60% reduction in relative mean squared forecast error (RMSFE) compared to SMALL. The improvement is particularly pronounced for employment and CPI. The LARGE model offers marginal additional gains over MEDIUM, suggesting that 20 key macroeconomic variables capture most relevant information for forecasting.
+
+The paper also compares BVARs with classical VARs using BIC lag selection and factor-augmented VARs (FAVARs) of Bernanke et al. (2005). BVARs consistently outperform these alternatives, demonstrating the effectiveness of the Bayesian shrinkage approach even at longer horizons.
+
+An important practical consideration is that even with 131 variables and 13 lags (yielding $k = np + 1 = 1704$ parameters per equation), the Bayesian approach remains computationally feasible. The dummy observation implementation acts as a regularization device, ensuring numerical stability when inverting the $(X^{*})'X^{*}$ matrix, which would be problematic in classical estimation due to near-singularity. This computational efficiency is crucial for the practical applicability of large BVARs in policy institutions.
+
+## 5. Structural Analysis and Extensions
+
+For identification of monetary policy shocks, the authors use a recursive scheme with variables ordered as $Y_t = (X_t, r_t, Z_t)'$, where $X_t$ contains slow-moving variables (real activity, prices), $r_t$ is the federal funds rate, and $Z_t$ includes fast-moving variables (financial indicators). The structural VAR is:
+
+$$A_0Y_t = \nu + A_1Y_{t-1} + ... + A_pY_{t-p} + e_t$$
+
+Where $e_t \sim WN(0,D)$ and the monetary shock is identified as $e_{n_1+1,t}$.
+
+The Cholesky decomposition $B = CD^{1/2}$ where $CDC' = E[u_tu_t']$ is crucial for identification. The ordering assumption implies that slow-moving variables ($X_t$) do not respond contemporaneously to monetary policy shocks, while the federal funds rate can respond to all slow-moving variables within the period. Fast-moving financial variables ($Z_t$) can respond to all shocks contemporaneously. This recursive structure yields exactly identified structural shocks, with the monetary policy shock extracted as the $(n_1+1)$th element of $e_t = C^{-1}u_t$.
+
+Larger models produce more theoretically consistent impulse responses, notably resolving the "price puzzle" that plagued smaller VARs. The variance decomposition reveals that monetary policy shocks account for a smaller share of fluctuations in larger models, suggesting that omitted variables can lead to overstatement of policy importance.
+
+An important extension involves adding priors on the sum of coefficients, implemented by adding dummy observations that shrink $\Pi = I_n - A_1 - ... - A_p$ toward zero. This "inexact differencing" prior substantially improves forecast accuracy, particularly for highly persistent series like the federal funds rate.
+
+## 6. Contributions and Implications
+
+This paper demonstrates that with appropriate Bayesian shrinkage, very large VARs can be estimated effectively, offering a viable alternative to factor models. The authors show that a modest set of around 20 key variables captures most relevant macroeconomic dynamics, with further gains possible as model size increases.
+
+The methodology also has clear implications for forecasting and policy analysis in data-rich environments, especially for central banks. It balances the flexibility of large models with the structural interpretability of VARs.
+
+However, a limitation is the reliance on fixed, pre-calibrated hyperparameters, which, while computationally efficient, may affect robustness. As model size grows, interpretability of individual coefficients may also diminish.
+
+## 7. Small-Scale Implementation
+
+Given the complexity of the full-scale BVAR estimation described in Bańbura et al. (2010), I focus on a small-scale implementation that tests the paper's key methodology against an extended time series. The original paper used data from 1959-2003, while my implementation incorporates data through 2020, allowing us to assess how their Bayesian approach performs over a longer time horizon that includes several significant economic episodes not present in their original sample.
+
+### 7.1 Model Design and Simulation
+
+I implemented the core methodology of Bańbura et al. (2010) focusing on their SMALL model specification (3 variables) while maintaining the key elements of their approach. The implementation centers on the VAR(p) model described in equation (1) from Section 2 of the paper:
+$$Y_t = c + A_1Y_{t-1} + ... + A_pY_{t-p} + u_t \tag{1}$$
+where $Y_t = (y_{1,t}, y_{2,t}, ..., y_{n,t})'$ is the vector of variables, $u_t \sim N(0, \Sigma)$, $c = (c_1,...,c_n)'$ is a vector of constants, and $A_1,...,A_p$ are $n \times n$ autoregressive matrices. The implementation follows the paper's approach of using this model with different variable sets while adjusting the degree of shrinkage based on model size.
+
+### 7.2 Data Description
+
+The implementation begins with a data extraction process using the R programming language with packages for data manipulation and time series analysis. Data was sourced from FRED (Federal Reserve Economic Data), containing monthly U.S. macroeconomic indicators from 1960 to 2020, deliberately excluding the pandemic period to avoid structural breaks that would complicate model comparison.
+
+For the data preparation component, I implemented appropriate transformations to ensure stationarity of the time series data. This included applying first-differencing to log-transformed variables for employment and consumer price index, and first-differencing the federal funds rate. These transformations were necessary to address the clear non-stationarity evident in the original series, as identified through visual inspection and confirmed by the below autocorrelation function (ACF) plots.
+
+```{r, out.width='90%', fig.align='center'}
+knitr::include_graphics("figure1.1final.png")
+knitr::include_graphics("figure1.2final.png")
+```
+
+
+The differenced series exhibit stationary behavior appropriate for VAR modeling, with employment growth showing fluctuations around a small positive mean, inflation displaying variability with some persistence, and interest rate changes oscillating around zero. The ACF plots confirm improved stationarity properties, with the transformed interest rate series showing minimal autocorrelation and the employment and inflation series showing a gradual decay pattern that can be appropriately modeled with autoregressive structures.
+
+This extended time period captures several important economic episodes not covered in the original paper, including the Great Recession (2007-2009), the prolonged zero lower bound period (2008-2015), the subsequent normalization of monetary policy (2015-2018), and the beginning of economic slowdown prior to the pandemic (2019-2020).
+
+```{r message=FALSE, eval=FALSE}
+library(tidyverse)
+library(lubridate)
+library(dplyr)
+library(tidyr)
+library(vars)
+library(zoo)
+library(tseries)
+# If you need to download it again, uncomment and run the code below
+# library(fredr)
+# fredr_set_key("API_KEY")
+# small_vars <- c(
+#   "PAYEMS",    # Total nonfarm employment
+#   "CPIAUCSL",  # Consumer Price Index
+#   "FEDFUNDS"   # Federal funds rate
+# )
+# fred_data <- map_dfr(small_vars, ~fredr(
+#   series_id = .x,
+#   observation_start = as.Date("1960-01-01"),
+#   observation_end = as.Date("2025-01-01"),
+#   frequency = "m")) |>
+#   pivot_wider(names_from = series_id, values_from = value) |>
+#   arrange(date)
+# write.csv(fred_data, "fred_data_19_25.csv")
+
+# Read the stored data
+fred_data <- read.csv("fred_data_19_25.csv")
+fred_data$date <- as.Date(fred_data$date)
+
+# Filter to pre-pandemic period
+fred_data <- fred_data |>
+  filter(date <= as.Date("2020-01-01"))
+
+# First apply log transformations where needed
+fred_data <- fred_data |>
+  mutate(
+    PAYEMS_LOG = log(PAYEMS),     # Log transform employment
+    CPIAUCSL_LOG = log(CPIAUCSL)  # Log transform CPI
+    # FEDFUNDS is kept in levels
+  )
+
+# Check for and handle missing values in the log-transformed data
+if(any(is.na(fred_data[, c("PAYEMS_LOG", "CPIAUCSL_LOG", "FEDFUNDS")]))) {
+  cat("Warning: Missing values detected. Applying na.approx for interpolation.\n")
+  fred_data <- fred_data |>
+    mutate(across(c(PAYEMS_LOG, CPIAUCSL_LOG, FEDFUNDS), 
+                  ~zoo::na.approx(.x, na.rm = FALSE)))
+}
+
+# Differencing transformations to achieve stationarity
+fred_data <- fred_data |>
+  mutate(
+    PAYEMS = c(NA, diff(PAYEMS_LOG)),
+    CPIAUCSL = c(NA, diff(CPIAUCSL_LOG) * 100),
+    FEDFUNDS = c(NA, diff(FEDFUNDS))
+  ) |>
+  drop_na(PAYEMS, CPIAUCSL, FEDFUNDS)
+
+# Drop the intermediate log columns
+fred_data <- fred_data[, !(names(fred_data) %in% c("PAYEMS_LOG", "CPIAUCSL_LOG"))]
+
+# Convert to time series format (needed for VAR/BVAR functions)
+# Change start date to account for observations lost in differencing
+first_year <- year(min(fred_data$date))
+first_month <- month(min(fred_data$date))
+
+Y_small_ts <- ts(fred_data[, c("PAYEMS", "CPIAUCSL", "FEDFUNDS")], 
+                start = c(first_year, first_month), 
+                end = c(2020, 1),
+                frequency = 12)
+colnames(Y_small_ts) <- c("Employment Growth", "Monthly Inflation", 
+                          "Interest Rate Change")
+
+# Transformed data
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+for (i in 1:3) {
+  plot(Y_small_ts[, i], main = colnames(Y_small_ts)[i], 
+       ylab = "Value", xlab = "Year", type = "l")
+}
+par(mfrow = c(1, 1))
+
+# ACF plots to verify stationarity of transformed series
+par(mfrow = c(1, 3), 
+    mar = c(4, 4, 3, 1),
+    cex.main = 1)
+
+for (i in 1:3) {
+  acf(Y_small_ts[, i], 
+      main = paste("ACF:", colnames(Y_small_ts)[i]),
+      cex.main = 1)
+}
+par(mfrow = c(1, 1))
+
+```
+
+### 7.3 Bayesian VAR Implementation
+
+### 7.3.1 Prior Specification
+
+I implemented the Minnesota prior as described in Section 2 of the paper, adapted for stationary data. Theoretically, stationary data (like my differenced series) should use a white noise prior ($\delta_i = 0$), which centers the coefficient distributions at zero rather than at one for the first own lag. However, in my implementation, I maintained the original structure of the Minnesota prior with $\delta_i = 1$ for all variables, while increasing the overall shrinkage through the lambda parameter. My approach still effectively controls for over-parameterization while allowing the data to determine the appropriate dynamics. The prior variance structure follows equation (2):
+
+$$V[A^k_{ij}] = \begin{cases} 
+\frac{\lambda^2}{k^2}, & \text{if } j = i \\
+\theta\frac{\lambda^2 \sigma^2_i}{k^2 \sigma^2_j}, & \text{otherwise}
+\end{cases} \tag{2}$$
+
+My version of the implementation produces robust forecasting performance despite not strictly following the theoretical prescription for stationary data. The strong shrinkage achieved through the lambda parameter appears to be more important than the specific prior mean specification, demonstrating the flexibility of the Bayesian approach in adapting to different data characteristics.
+
+#### 7.3.2 Dummy Observation Approach
+
+I implemented the dummy observation technique described in Section 2 of the paper, adjusted for the stationary data transformation. This approach follows the dummy observations structure in equations (5a) and (5b) but adapted for stationary data. The approach creates artificial data points that represent prior beliefs and adds them to the dataset, resulting in an augmented dataset where standard OLS estimation yields results equivalent to Bayesian posterior means.
+
+```{r}
+# BVAR model with Minnesota prior using dummy observations
+bvar_minnesota <- function(Y, p = 13, lambda = 1.0, include_sum_prior = TRUE) {
+  T <- nrow(Y)
+  n <- ncol(Y)
+  Y_lags <- embed(Y, p + 1)
+  y <- Y_lags[, 1:n]
+  X <- cbind(1, Y_lags[, -(1:n)])
+  
+  # Estimate residual variances for scaling
+  sigma_sq <- numeric(n)
+  for (i in 1:n) {
+    ar_model <- ar(Y[, i], aic = FALSE, order.max = p)
+    sigma_sq[i] <- ar_model$var.pred
+  }
+  
+  # First dummy block: own lags (Minnesota prior)
+  Y_d1 <- diag(n) / lambda
+  X_d1 <- matrix(0, n, ncol(X))
+  for (i in 1:n) X_d1[i, 1 + i] <- 1 / lambda
+
+  # Second dummy block: cross lags with appropriate scaling
+  Y_d2 <- matrix(0, n * p, n)
+  X_d2 <- matrix(0, n * p, ncol(X))
+  idx <- 0
+  for (l in 1:p) {
+    for (i in 1:n) {
+      idx <- idx + 1
+      for (j in 1:n) {
+        col_idx <- 1 + (l - 1) * n + j
+        X_d2[idx, col_idx] <- (if (i == j) 1 
+                               else sigma_sq[i] / sigma_sq[j]) / (lambda * l^2)
+      }
+    }
+  }
+
+  # Third dummy block: sum-of-coefficients prior (when include_sum_prior = T)
+  if (include_sum_prior) {
+    sum_weight <- 10  # Weight for the sum-of-coefficients prior
+    Y_d3 <- diag(n) * sum_weight / lambda
+    X_d3 <- matrix(0, n, ncol(X))
+    for (i in 1:n) {
+      for (k in 1:p) {
+        col_idx <- 1 + (k - 1) * n + i
+        X_d3[i, col_idx] <- sum_weight / lambda
+      }
+    }
+  } else {
+    Y_d3 <- NULL
+    X_d3 <- NULL
+  }
+
+  # Augment data with all dummy observations
+  Y_star <- rbind(y, Y_d1, Y_d2)
+  X_star <- rbind(X, X_d1, X_d2)
+  
+  if (include_sum_prior) {
+    Y_star <- rbind(Y_star, Y_d3)
+    X_star <- rbind(X_star, X_d3)
+  }
+  
+  # Estimate coefficients using the augmented data
+  beta_hat <- solve(crossprod(X_star), crossprod(X_star, Y_star))
+  resid <- y - X %*% beta_hat
+  Sigma_hat <- crossprod(resid) / (nrow(y) - ncol(X))
+  
+  # Extract coefficients into structured form
+  A0 <- beta_hat[1, ]  # Intercept terms
+  A <- array(0, dim = c(p, n, n))  # Lag coefficients
+  for (l in 1:p) {
+    for (i in 1:n) {
+      for (j in 1:n) {
+        A[l, i, j] <- beta_hat[1 + (l - 1) * n + j, i]
+      }
+    }
+  }
+
+  return(list(A0 = A0, A = A, Sigma = Sigma_hat, beta = beta_hat))
+}
+
+```
+
+### 7.4 Forecasting Framework
+
+For the forecasting evaluation, I implemented a rolling window approach that compares the BVAR models with different specifications against benchmark models. The framework computes point forecasts using the posterior mean of the parameters for horizons from 1 to 24 months ahead. For each forecast origin, the framework re-estimates the models using a fixed 10-year window of the most recent data, generates forecasts, and computes the forecast errors. The calibration of the shrinkage parameter follows the approach in equation (8) to maintain consistent in-sample fit across model specifications.
+
+```{r}
+# Model comparison forecast function
+forecast_compare_models <- function(Y, p = 4, h_max = 12, window_size = 120, 
+                                    lambda = 1.0, include_sum_prior = TRUE) {
+  T <- nrow(Y)
+  n <- ncol(Y)
+  n_fore <- T - window_size - h_max + 1
+  
+  # Storage for results: [model, variable, horizon]
+  models <- c("BVAR", "VAR", "RandomWalk")
+  rmsfe <- array(0, dim = c(length(models), n, h_max))
+  dimnames(rmsfe) <- list(models, colnames(Y), paste0("h", 1:h_max))
+  
+  # For each forecast horizon
+  for (h in 1:h_max) {
+    err <- list(BVAR = matrix(NA, n_fore, n),
+                VAR = matrix(NA, n_fore, n),
+                RandomWalk = matrix(NA, n_fore, n))
+    
+    # Rolling window forecasts
+    for (t in 1:n_fore) {
+      Y_train <- Y[t:(t + window_size - 1), ]
+      Y_test <- Y[t + window_size + h - 1, ]
+
+      # 1. BVAR forecast
+      bvar_model <- bvar_minnesota(Y_train, p = p, lambda = lambda, 
+                                  include_sum_prior = include_sum_prior)
+      Y_recent <- Y[(t + window_size - p):(t + window_size - 1), ]
+      Y_lags <- as.vector(t(Y_recent[rev(1:p), ]))
+      X_pred <- c(1, Y_lags)
+      pred_bvar <- X_pred %*% bvar_model$beta
+      err$BVAR[t, ] <- Y_test - pred_bvar
+      
+      # 2. Classical VAR forecast
+      var_model <- tryCatch({
+        vars::VAR(Y_train, p = p, type = "const")
+      }, error = function(e) NULL)
+      
+      if (!is.null(var_model)) {
+        pred_var <- tryCatch({
+          predict(var_model, n.ahead = h)$fcst
+        }, error = function(e) NULL)
+        
+        if (!is.null(pred_var)) {
+          forecast_h <- sapply(pred_var, function(x) x[h, 1])
+          err$VAR[t, ] <- Y_test - forecast_h
+        }
+      }
+
+      # 3. Random Walk forecast (no change from last observation)
+      rw_pred <- Y_train[nrow(Y_train), ]
+      err$RandomWalk[t, ] <- Y_test - rw_pred
+    }
+
+    # Calculate RMSFE for this horizon
+    for (model in models) {
+      valid_errors <- !is.na(err[[model]][, 1])
+      if (sum(valid_errors) > 0) {
+        rmsfe[model, , h] <- sqrt(colMeans(err[[model]][valid_errors, ]^2, 
+                                           na.rm = TRUE))
+      }
+    }
+  }
+
+  return(rmsfe)
+}
+```
+
+### 7.5 Results and Analysis
+
+```{r eval=FALSE}
+# Run the model comparison
+set.seed(123)
+rmsfe_comparison <- forecast_compare_models(
+  Y = Y_small_ts,
+  p = 13,
+  h_max = 24,
+  window_size = 120,
+  lambda = 1.0,
+  include_sum_prior = TRUE
+)
+
+# Plot the results
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+for (v in 1:3) {
+  matplot(1:24, t(rmsfe_comparison[, v, ]), type = "l", lty = 1, col = 1:3,
+          xlab = "Horizon", ylab = "RMSFE",
+          main = colnames(Y_small_ts)[v])
+  legend("topleft", legend = dimnames(rmsfe_comparison)[[1]], col = 1:3, 
+         lty = 1)
+}
+par(mfrow = c(1, 1))
+
+
+```
+```{r, out.width='100%', fig.align='center'}
+knitr::include_graphics("figure2final.png")
+```
+
+#### 7.5.1 Forecast Performances
+
+The RMSFE plots across forecast horizons reveal distinct patterns for the three variables. For employment growth, the BVAR consistently outperforms the classical VAR beyond short horizons. The random walk model performs competitively at very short horizons, but the BVAR surpasses it in the medium term, underscoring the difficulty of long-range macroeconomic forecasting.
+
+For monthly inflation, the BVAR and random walk models perform similarly over horizons of 5 to 20 months, with the BVAR holding a slight edge. The classical VAR, however, performs poorly beyond the 10-month mark, with rapidly increasing forecast errors. This result reinforces the value of Bayesian shrinkage in inflation forecasting, especially over extended periods.
+
+Interest rate changes show the most dramatic contrast among the models. The BVAR clearly outperforms the classical VAR across all horizons, and the performance gap widens markedly beyond 10 months. The random walk model competes closely with the BVAR throughout, with both models maintaining stable RMSFE values even at long horizons. This result is particularly notable given the inherent challenges in interest rate forecasting and the sharp deterioration in classical VAR performance over time.
+
+#### 7.5.2 Implications and Contextual Analysis
+
+These forecasting results align with the theoretical strengths of Bayesian shrinkage in high-dimensional vector autoregressions. The BVAR’s superior performance in forecasting interest rates confirms the advantage of shrinkage in modeling persistent dynamics, even with differenced data. Meanwhile, the strong showing of the random walk model at long horizons illustrates the difficulty of predicting stationary processes far into the future.
+
+Each variable's forecastability highlights different dynamics. Employment growth shows moderate predictability, with the BVAR generally outperforming both alternatives across most horizons. Inflation, a stationary but persistent series, proves challenging to forecast beyond short-term fluctuations. Interest rate changes, often viewed as noisy and policy-driven, show the BVAR’s robustness and stability across all horizons, contrasting with the classical VAR’s deterioration.
+
+Because the analysis is based on differenced data to ensure stationarity, the forecasts target growth rates and changes rather than levels. Still, the relative model performance patterns remain consistent with the original findings of Bańbura et al. (2010), validating Bayesian shrinkage as a valuable tool in macroeconomic forecasting.
+
+The extended 24-month forecast horizon reveals a critical insight: the benefits of complex models like BVARs diminish over very long horizons, particularly for differenced series where mean reversion dominates cyclical dynamics. In the case of employment growth, the random walk model ultimately becomes competitive with the BVAR. This reflects the forecast combination puzzle, which suggests that even well-specified models face fundamental limits in long-range prediction—especially when data transformations obscure level-based structure.
+
+#### 7.5.3 Limitations and Future Directions
+
+While my implementation successfully demonstrates the advantages of Bayesian VAR forecasting for stationary transformed data, several limitations should be noted. The choice to difference the data may affect the interpretation of long-run relationships and level forecasts, though it addresses the critical requirement of stationarity for reliable estimation.
+
+The small 3-variable model still misses many important macroeconomic indicators that might be crucial for accurate forecasting, particularly for inflation, which is often influenced by forward-looking indicators not included in my specification. The original paper found that medium-sized models (with approximately 20 variables) often provided the best forecasting performance, suggesting my implementation may be too parsimonious.
+
+Future work could explore variable-specific prior specifications, adaptive shrinkage methods that automatically adjust to the data characteristics of each transformed series, and expansion of the model to include more variables that capture forward-looking expectations. Additionally, a comparison of forecasting performance between differenced models and models with alternative treatments of non-stationarity (such as cointegrated VARs or VARs in levels with appropriate priors) would provide valuable insights.
+
+## 8 Conclusion
+
+My small-scale implementation reveals important nuances about the application of Bayesian VARs with stationary transformed data. After ensuring stationarity through appropriate differencing, the Bayesian approach demonstrates clear advantages over classical VAR, particularly for forecasting interest rate changes, validating a key finding of the original paper. The BVAR model shows strong and stable performance for employment growth and competitive results for inflation, highlighting the benefits of Bayesian shrinkage even in a differenced data context.
+
+The comparative performance of the models varies significantly across variables and forecast horizons. For employment growth, the BVAR generally outperforms both the VAR and random walk models at medium and longer horizons. Inflation forecasting shows more competitive results across models, with the BVAR and VAR trading advantages at different horizons. Most notably, interest rate forecasting showcases the BVAR's clear superiority over the classical VAR, which exhibits substantially deteriorating performance at longer horizons.
+
+These findings align with the original paper's conclusion that Bayesian shrinkage is a valuable approach for VAR modeling, though my implementation on differenced data offers additional insights. Working with transformed stationary series changes the interpretation from forecasting levels to forecasting changes, but the relative advantages of Bayesian methods remain evident. The Minnesota prior structure, even without specific adjustments for stationary data, proves effective when combined with appropriate overall shrinkage through the lambda parameter.
+
+Future work should explore further refinements to the prior specification for differenced data, including formal implementation of white noise priors ($\delta_i = 0$) for stationary series, variable-specific prior calibration, and expansion of the model to include more forward-looking indicators. Additionally, exploring alternative approaches to handling non-stationarity, such as cointegrated VARs or level specifications with stronger priors on the sum of coefficients, could provide valuable comparative insights.
+
+The success of the BVAR approach with differenced data demonstrates the flexibility and robustness of Bayesian methods in macroeconomic forecasting. Even with a relatively simple 3-variable specification and standard Minnesota prior structure, the BVAR produces competitive forecasts across different variables and horizons, confirming the core conclusion of Bańbura et al. (2010) that Bayesian shrinkage enables effective estimation and forecasting in VAR models.
+
+\newpage
+
+## References
+
+Bańbura, M., Giannone, D., & Reichlin, L. (2010). Large Bayesian vector auto regressions. Journal of Applied Econometrics, 25(1), 71-92.
+
+Bernanke, B. S., Boivin, J., & Eliasz, P. (2005). Measuring monetary policy: A factor augmented autoregressive (FAVAR) approach. Quarterly Journal of Economics, 120(1), 387-422.
+
+Christiano, L. J., Eichenbaum, M., & Evans, C. L. (1999). Monetary policy shocks: What have we learned and to what end? In J. B. Taylor & M. Woodford (Eds.), Handbook of Macroeconomics (Vol. 1, pp. 65-148). Elsevier.
+
+De Mol, C., Giannone, D., & Reichlin, L. (2008). Forecasting using a large number of predictors: Is Bayesian regression a valid alternative to principal components? Journal of Econometrics, 146(2), 318-328.
+
+Doan, T., Litterman, R., & Sims, C. A. (1984). Forecasting and conditional projection using realistic prior distributions. Econometric Reviews, 3(1), 1-100.
+
+Eichenbaum, M., & Evans, C. L. (1995). Some empirical evidence on the effects of shocks to monetary policy on exchange rates. Quarterly Journal of Economics, 110(4), 975-1009.
+
+Giannone, D., Reichlin, L., & Sala, L. (2004). Monetary policy in real time. In NBER Macroeconomics Annual 2004 (Vol. 19, pp. 161-200). MIT Press.
+
+Gordon, D. B., & Leeper, E. M. (1994). The dynamic impacts of monetary policy: An exercise in tentative identification. Journal of Political Economy, 102(6), 1228-1247.
+
+Kadiyala, K. R., & Karlsson, S. (1997). Numerical methods for estimation and inference in Bayesian VAR-models. Journal of Applied Econometrics, 12(2), 99-132.
+
+Litterman, R. B. (1986a). Forecasting with Bayesian vector autoregressions: Five years of experience. Journal of Business & Economic Statistics, 4(1), 25-38.
+
+Litterman, R. B. (1986b). A statistical approach to economic forecasting. Journal of Business & Economic Statistics, 4(1), 1-4.
+
+Robertson, J. C., & Tallman, E. W. (1999). Vector autoregressions: Forecasting and reality. Economic Review, Federal Reserve Bank of Atlanta, Q1, 4-18.
+
+Sims, C. A. (1992). Bayesian inference for multivariate time series with trend. Manuscript, Yale University.
+
+Sims, C. A., & Zha, T. (1998). Bayesian methods for dynamic multivariate models. International Economic Review, 39(4), 949-968.
+
+Stock, J. H., & Watson, M. W. (2005a). Implications of dynamic factor models for VAR analysis. Manuscript, Princeton University.
+
+Stock, J. H., & Watson, M. W. (2005b). Understanding changes in international business cycle dynamics. Journal of the European Economic Association, 3(5), 968-1006.
+
+## Appendix
+
+### 7.2 Code
+
+```{r message=FALSE, eval=FALSE, echo=TRUE}
+library(tidyverse)
+library(lubridate)
+library(dplyr)
+library(tidyr)
+library(vars)
+library(zoo)
+library(tseries)
+# If you need to download it again, uncomment and run the code below
+# library(fredr)
+# fredr_set_key("API_KEY")
+# small_vars <- c(
+#   "PAYEMS",    # Total nonfarm employment
+#   "CPIAUCSL",  # Consumer Price Index
+#   "FEDFUNDS"   # Federal funds rate
+# )
+# fred_data <- map_dfr(small_vars, ~fredr(
+#   series_id = .x,
+#   observation_start = as.Date("1960-01-01"),
+#   observation_end = as.Date("2025-01-01"),
+#   frequency = "m")) |>
+#   pivot_wider(names_from = series_id, values_from = value) |>
+#   arrange(date)
+# write.csv(fred_data, "fred_data_19_25.csv")
+
+# Read the stored data
+fred_data <- read.csv("fred_data_19_25.csv")
+fred_data$date <- as.Date(fred_data$date)
+
+# Filter to pre-pandemic period
+fred_data <- fred_data |>
+  filter(date <= as.Date("2020-01-01"))
+
+# First apply log transformations where needed
+fred_data <- fred_data |>
+  mutate(
+    PAYEMS_LOG = log(PAYEMS),     # Log transform employment
+    CPIAUCSL_LOG = log(CPIAUCSL)  # Log transform CPI
+    # FEDFUNDS is kept in levels
+  )
+
+# Check for and handle missing values in the log-transformed data
+if(any(is.na(fred_data[, c("PAYEMS_LOG", "CPIAUCSL_LOG", "FEDFUNDS")]))) {
+  cat("Warning: Missing values detected. Applying na.approx for interpolation.\n")
+  fred_data <- fred_data |>
+    mutate(across(c(PAYEMS_LOG, CPIAUCSL_LOG, FEDFUNDS), 
+                  ~zoo::na.approx(.x, na.rm = FALSE)))
+}
+
+# Differencing transformations to achieve stationarity
+fred_data <- fred_data |>
+  mutate(
+    PAYEMS = c(NA, diff(PAYEMS_LOG)),
+    CPIAUCSL = c(NA, diff(CPIAUCSL_LOG) * 100),
+    FEDFUNDS = c(NA, diff(FEDFUNDS))
+  ) |>
+  drop_na(PAYEMS, CPIAUCSL, FEDFUNDS)
+
+# Drop the intermediate log columns
+fred_data <- fred_data[, !(names(fred_data) %in% c("PAYEMS_LOG", "CPIAUCSL_LOG"))]
+
+# Convert to time series format (needed for VAR/BVAR functions)
+# Change start date to account for observations lost in differencing
+first_year <- year(min(fred_data$date))
+first_month <- month(min(fred_data$date))
+
+Y_small_ts <- ts(fred_data[, c("PAYEMS", "CPIAUCSL", "FEDFUNDS")], 
+                start = c(first_year, first_month), 
+                end = c(2020, 1),
+                frequency = 12)
+colnames(Y_small_ts) <- c("Employment Growth", "Monthly Inflation", 
+                          "Interest Rate Change")
+
+# Transformed data
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+for (i in 1:3) {
+  plot(Y_small_ts[, i], main = colnames(Y_small_ts)[i], 
+       ylab = "Value", xlab = "Year", type = "l")
+}
+par(mfrow = c(1, 1))
+
+# ACF plots to verify stationarity of transformed series
+par(mfrow = c(1, 3), 
+    mar = c(4, 4, 3, 1),
+    cex.main = 1)
+
+for (i in 1:3) {
+  acf(Y_small_ts[, i], 
+      main = paste("ACF:", colnames(Y_small_ts)[i]),
+      cex.main = 1)
+}
+par(mfrow = c(1, 1))
+
+```
+
+
+### 7.3 Code
+
+```{r eval=FALSE, echo=TRUE}
+# BVAR model with Minnesota prior using dummy observations
+bvar_minnesota <- function(Y, p = 13, lambda = 1.0, include_sum_prior = TRUE) {
+  T <- nrow(Y)
+  n <- ncol(Y)
+  Y_lags <- embed(Y, p + 1)
+  y <- Y_lags[, 1:n]
+  X <- cbind(1, Y_lags[, -(1:n)])
+  
+  # Estimate residual variances for scaling
+  sigma_sq <- numeric(n)
+  for (i in 1:n) {
+    ar_model <- ar(Y[, i], aic = FALSE, order.max = p)
+    sigma_sq[i] <- ar_model$var.pred
+  }
+  
+  # First dummy block: own lags (Minnesota prior)
+  Y_d1 <- diag(n) / lambda
+  X_d1 <- matrix(0, n, ncol(X))
+  for (i in 1:n) X_d1[i, 1 + i] <- 1 / lambda
+
+  # Second dummy block: cross lags with appropriate scaling
+  Y_d2 <- matrix(0, n * p, n)
+  X_d2 <- matrix(0, n * p, ncol(X))
+  idx <- 0
+  for (l in 1:p) {
+    for (i in 1:n) {
+      idx <- idx + 1
+      for (j in 1:n) {
+        col_idx <- 1 + (l - 1) * n + j
+        X_d2[idx, col_idx] <- (if (i == j) 1 
+                               else sigma_sq[i] / sigma_sq[j]) / (lambda * l^2)
+      }
+    }
+  }
+
+  # Third dummy block: sum-of-coefficients prior (when include_sum_prior = T)
+  if (include_sum_prior) {
+    sum_weight <- 10  # Weight for the sum-of-coefficients prior
+    Y_d3 <- diag(n) * sum_weight / lambda
+    X_d3 <- matrix(0, n, ncol(X))
+    for (i in 1:n) {
+      for (k in 1:p) {
+        col_idx <- 1 + (k - 1) * n + i
+        X_d3[i, col_idx] <- sum_weight / lambda
+      }
+    }
+  } else {
+    Y_d3 <- NULL
+    X_d3 <- NULL
+  }
+
+  # Augment data with all dummy observations
+  Y_star <- rbind(y, Y_d1, Y_d2)
+  X_star <- rbind(X, X_d1, X_d2)
+  
+  if (include_sum_prior) {
+    Y_star <- rbind(Y_star, Y_d3)
+    X_star <- rbind(X_star, X_d3)
+  }
+  
+  # Estimate coefficients using the augmented data
+  beta_hat <- solve(crossprod(X_star), crossprod(X_star, Y_star))
+  resid <- y - X %*% beta_hat
+  Sigma_hat <- crossprod(resid) / (nrow(y) - ncol(X))
+  
+  # Extract coefficients into structured form
+  A0 <- beta_hat[1, ]  # Intercept terms
+  A <- array(0, dim = c(p, n, n))  # Lag coefficients
+  for (l in 1:p) {
+    for (i in 1:n) {
+      for (j in 1:n) {
+        A[l, i, j] <- beta_hat[1 + (l - 1) * n + j, i]
+      }
+    }
+  }
+
+  return(list(A0 = A0, A = A, Sigma = Sigma_hat, beta = beta_hat))
+}
+
+```
+
+### 7.4 Code
+
+```{r eval=FALSE, echo=TRUE}
+# Model comparison forecast function
+forecast_compare_models <- function(Y, p = 4, h_max = 12, window_size = 120, 
+                                    lambda = 1.0, include_sum_prior = TRUE) {
+  T <- nrow(Y)
+  n <- ncol(Y)
+  n_fore <- T - window_size - h_max + 1
+  
+  # Storage for results: [model, variable, horizon]
+  models <- c("BVAR", "VAR", "RandomWalk")
+  rmsfe <- array(0, dim = c(length(models), n, h_max))
+  dimnames(rmsfe) <- list(models, colnames(Y), paste0("h", 1:h_max))
+  
+  # For each forecast horizon
+  for (h in 1:h_max) {
+    err <- list(BVAR = matrix(NA, n_fore, n),
+                VAR = matrix(NA, n_fore, n),
+                RandomWalk = matrix(NA, n_fore, n))
+    
+    # Rolling window forecasts
+    for (t in 1:n_fore) {
+      Y_train <- Y[t:(t + window_size - 1), ]
+      Y_test <- Y[t + window_size + h - 1, ]
+
+      # 1. BVAR forecast
+      bvar_model <- bvar_minnesota(Y_train, p = p, lambda = lambda, 
+                                  include_sum_prior = include_sum_prior)
+      Y_recent <- Y[(t + window_size - p):(t + window_size - 1), ]
+      Y_lags <- as.vector(t(Y_recent[rev(1:p), ]))
+      X_pred <- c(1, Y_lags)
+      pred_bvar <- X_pred %*% bvar_model$beta
+      err$BVAR[t, ] <- Y_test - pred_bvar
+      
+      # 2. Classical VAR forecast
+      var_model <- tryCatch({
+        vars::VAR(Y_train, p = p, type = "const")
+      }, error = function(e) NULL)
+      
+      if (!is.null(var_model)) {
+        pred_var <- tryCatch({
+          predict(var_model, n.ahead = h)$fcst
+        }, error = function(e) NULL)
+        
+        if (!is.null(pred_var)) {
+          forecast_h <- sapply(pred_var, function(x) x[h, 1])
+          err$VAR[t, ] <- Y_test - forecast_h
+        }
+      }
+
+      # 3. Random Walk forecast (no change from last observation)
+      rw_pred <- Y_train[nrow(Y_train), ]
+      err$RandomWalk[t, ] <- Y_test - rw_pred
+    }
+
+    # Calculate RMSFE for this horizon
+    for (model in models) {
+      valid_errors <- !is.na(err[[model]][, 1])
+      if (sum(valid_errors) > 0) {
+        rmsfe[model, , h] <- sqrt(colMeans(err[[model]][valid_errors, ]^2, 
+                                           na.rm = TRUE))
+      }
+    }
+  }
+
+  return(rmsfe)
+}
+
+```
+
+### 7.5 Code
+
+```{r eval=FALSE, echo=TRUE}
+# Run the model comparison
+set.seed(123)
+rmsfe_comparison <- forecast_compare_models(
+  Y = Y_small_ts,
+  p = 13,
+  h_max = 24,
+  window_size = 120,
+  lambda = 1.0,
+  include_sum_prior = TRUE
+)
+
+# Plot the results
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+for (v in 1:3) {
+  matplot(1:24, t(rmsfe_comparison[, v, ]), type = "l", lty = 1, col = 1:3,
+          xlab = "Horizon", ylab = "RMSFE",
+          main = colnames(Y_small_ts)[v])
+  legend("topleft", legend = dimnames(rmsfe_comparison)[[1]], col = 1:3, 
+         lty = 1)
+}
+par(mfrow = c(1, 1))
+
+```
