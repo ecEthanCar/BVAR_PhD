@@ -1,7 +1,7 @@
 ---
 title: "An Analysis and Small-Scale Implementation of Large Bayesian Vector Auto Regressions"
 subtitle: "Course Paper for STSCI 6780: Bayesian Statistics and Data Analysis (Spring 2025)"
-author: "Ethan Carlson"
+author: "Ethan A. Carlson"
 output:
   pdf_document: default
   html_document: default
@@ -150,7 +150,7 @@ This extended time period captures several important economic episodes not cover
 
 #### 7.3.1 Prior Specification
 
-I implemented the Minnesota prior as described in Section 2 of the paper, adapted for stationary data. Theoretically, stationary data (like my differenced series) should use a white noise prior ($\delta_i = 0$), which centers the coefficient distributions at zero rather than at one for the first own lag. Following the paper, I set $\delta_i = 0$ for all three variables and fix the overall tightness at $\lambda = 1$. The prior variance structure follows equation (2) with $\theta = 1$, as the normal-inverted Wishart form requires.
+I implemented the Minnesota prior as described in Section 2 of the paper, adapted for stationary data. Theoretically, stationary data (like my differenced series) should use a white noise prior ($\delta_i = 0$), which centers the coefficient distributions at zero rather than at one for the first own lag. Following the paper's recommendation for stationary variables, I set $\delta_i = 0$. I also fix the overall tightness at $\lambda = 1$. The prior variance structure follows equation (2) with $\theta = 1$, as the normal-inverted Wishart form requires.
 
 $$V[A^k_{ij}] = \begin{cases} 
 \frac{\lambda^2}{k^2}, & \text{if } j = i \\
